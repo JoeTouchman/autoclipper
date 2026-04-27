@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const multer = require('multer');
 const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -25,6 +26,14 @@ const CLIPS_DIR = path.join(__dirname, 'clips');
 if (!fs.existsSync(CLIPS_DIR)) fs.mkdirSync(CLIPS_DIR, { recursive: true });
 
 const jobs = {};
+
+const uploadMiddleware = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, WORK_DIR),
+    filename:    (req, file, cb) => cb(null, crypto.randomUUID() + path.extname(file.originalname)),
+  }),
+  limits: { fileSize: 500 * 1024 * 1024 },
+});
 
 // ─── Binary resolution ────────────────────────────────────────────────────────
 function findBinary(name) {
@@ -265,17 +274,20 @@ app.post('/api/clip', (req, res) => {
   if (!srcJob || srcJob.status !== 'ready' || !srcJob.filePath) return res.status(400).json({ error: 'Source not ready' });
   if (!fs.existsSync(srcJob.filePath)) return res.status(400).json({ error: 'Source file missing' });
 
-  const clipJobId    = crypto.randomUUID();
-  const safeFilename = filename.replace(/[/\\?%*:|"<>]/g, '_');
-  const outPath      = path.join(CLIPS_DIR, safeFilename);
+  const clipJobId = crypto.randomUUID();
+  const safeBase  = filename.replace(/[/\\?%*:|"<>]/g, '_').replace(/\.[^.]+$/, '');
+  const outPath   = path.join(CLIPS_DIR, safeBase + '.mp4');
 
-  jobs[clipJobId] = { status: 'processing', progress: 0, message: 'Starting...', filePath: outPath, filename: safeFilename };
+  jobs[clipJobId] = { status: 'processing', progress: 0, message: 'Starting...', filePath: outPath, filename: safeBase + '.avi' };
   res.json({ jobId: clipJobId });
 
   const proc = spawn(FFMPEG, [
     '-y', '-ss', String(startTime), '-i', srcJob.filePath,
-    '-t', String(duration), '-c:v', 'mpeg4', '-q:v', '5',
-    '-c:a', 'mp3', '-b:a', '128k', outPath,
+    '-t', String(duration),
+    '-c:v', 'libx264', '-crf', '23', '-preset', 'fast',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-movflags', '+faststart',
+    outPath,
   ]);
 
   proc.on('error', err => {
@@ -305,22 +317,97 @@ app.post('/api/clip', (req, res) => {
 // ─── GET /api/clips ───────────────────────────────────────────────────────────
 app.get('/api/clips', (req, res) => {
   try {
-    const files = fs.readdirSync(CLIPS_DIR).filter(f => f.endsWith('.avi'))
-      .map(f => { const s = fs.statSync(path.join(CLIPS_DIR, f)); return { filename: f, size: s.size, created: s.mtimeMs }; })
+    const files = fs.readdirSync(CLIPS_DIR).filter(f => /\.mp4$/i.test(f))
+      .map(f => { const s = fs.statSync(path.join(CLIPS_DIR, f)); return { filename: f.replace(/\.mp4$/i, '.avi'), size: s.size, created: s.mtimeMs }; })
       .sort((a, b) => b.created - a.created);
     res.json({ clips: files });
   } catch { res.json({ clips: [] }); }
 });
 
+// Download as AVI — find the stored MP4, convert to AVI on the fly via ffmpeg pipe
 app.get('/api/download-clip/:filename', (req, res) => {
-  const fp = path.join(CLIPS_DIR, path.basename(req.params.filename));
+  const base    = path.basename(req.params.filename).replace(/\.[^.]+$/, '');
+  const mp4Path = path.join(CLIPS_DIR, base + '.mp4');
+  if (!fs.existsSync(mp4Path)) return res.status(404).json({ error: 'Not found' });
+  const aviName = base + '.avi';
+  res.setHeader('Content-Disposition', `attachment; filename="${aviName}"`);
+  res.setHeader('Content-Type', 'video/x-msvideo');
+  const proc = spawn(FFMPEG, [
+    '-i', mp4Path,
+    '-c:v', 'mpeg4', '-q:v', '5',
+    '-c:a', 'libmp3lame', '-b:a', '128k',
+    '-f', 'avi', 'pipe:1',
+  ]);
+  proc.stdout.pipe(res);
+  proc.stderr.on('data', () => {});
+  req.on('close', () => { try { proc.kill(); } catch {} });
+});
+
+// Stream for browser playback — serves the stored MP4 directly with range-request support
+app.get('/api/stream-clip/:filename', (req, res) => {
+  const base = path.basename(req.params.filename).replace(/\.[^.]+$/, '');
+  const fp   = path.join(CLIPS_DIR, base + '.mp4');
   if (!fs.existsSync(fp)) return res.status(404).json({ error: 'Not found' });
-  res.download(fp);
+  const stat  = fs.statSync(fp);
+  const range = req.headers.range;
+  if (range) {
+    const [s, e] = range.replace(/bytes=/, '').split('-');
+    const start  = parseInt(s, 10);
+    const end    = e ? parseInt(e, 10) : stat.size - 1;
+    res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1, 'Content-Type': 'video/mp4' });
+    fs.createReadStream(fp, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, { 'Content-Length': stat.size, 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' });
+    fs.createReadStream(fp).pipe(res);
+  }
 });
 
 app.delete('/api/clip/:filename', (req, res) => {
   try { fs.unlinkSync(path.join(CLIPS_DIR, path.basename(req.params.filename))); } catch {}
   res.json({ ok: true });
+});
+
+// Upload a local video file for compare-page streaming.
+// Native browser formats (mp4/webm/mov) are served as-is via /api/video/:id.
+// Everything else (avi, mkv, etc.) is converted to MP4 first.
+app.post('/api/upload-for-compare', uploadMiddleware.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file received' });
+  const inPath = req.file.path;
+  const ext    = path.extname(req.file.originalname).toLowerCase();
+  const id     = crypto.randomUUID();
+
+  const nativeExts = new Set(['.mp4', '.webm', '.ogg', '.mov', '.m4v']);
+  if (nativeExts.has(ext)) {
+    jobs[id] = { status: 'ready', filePath: inPath, message: 'Ready' };
+    return res.json({ streamUrl: '/api/video/' + id });
+  }
+
+  const outPath  = path.join(WORK_DIR, id + '.mp4');
+  let responded  = false;
+
+  const proc = spawn(FFMPEG, [
+    '-y', '-i', inPath,
+    '-c:v', 'libx264', '-crf', '23', '-preset', 'fast',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-movflags', '+faststart',
+    outPath,
+  ]);
+  proc.stderr.on('data', () => {});
+
+  proc.on('error', err => {
+    if (responded) return; responded = true;
+    try { fs.unlinkSync(inPath); } catch {}
+    res.status(500).json({ error: 'ffmpeg error: ' + err.message });
+  });
+
+  proc.on('close', code => {
+    if (responded) return; responded = true;
+    try { fs.unlinkSync(inPath); } catch {}
+    if (code !== 0 || !fs.existsSync(outPath))
+      return res.status(500).json({ error: 'Conversion failed (ffmpeg code ' + code + ')' });
+    jobs[id] = { status: 'ready', filePath: outPath, message: 'Ready' };
+    res.json({ streamUrl: '/api/video/' + id });
+  });
 });
 
 app.get('/compare', (req, res) => res.sendFile(path.join(__dirname, 'public', 'compare.html')));
